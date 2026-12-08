@@ -911,12 +911,3 @@ def crear_proyecto_pbip(output_dir, data_excel_path):
 
     logging.info(f"¡Proyecto Power BI (.pbip) creado exitosamente en: {pbip_file}!")
     return pbip_file
-
-if __name__ == "__main__":
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    out_dir = os.path.join(script_dir, "_salidas_integradas", "PowerBI_Project")
-    
-    pbi_files = glob.glob(os.path.join(script_dir, "_salidas_integradas", "Base_PowerBI_Agregados_*.xlsx"))
-    data_file = pbi_files[-1] if pbi_files else os.path.join(script_dir, "_salidas_integradas", "Base_PowerBI_Agregados.xlsx")
-    
-    crear_proyecto_pbip(out_dir, data_file)

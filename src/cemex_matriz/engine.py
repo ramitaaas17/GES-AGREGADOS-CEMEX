@@ -3,19 +3,23 @@ import sys
 import re
 import glob
 import time
-import pickle
-import argparse
 import logging
 from datetime import datetime, date
 from pathlib import Path
+import numpy as np
 import pandas as pd
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils.dataframe import dataframe_to_rows
 from openpyxl.utils import get_column_letter
+from openpyxl.styles.cell_style import StyleArray
+from openpyxl.styles.numbers import BUILTIN_FORMATS_REVERSE, BUILTIN_FORMATS_MAX_SIZE
+from copy import copy
 
-# Configuración de Logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+from . import cache as _cache
+from . import catalogos as _catalogos
+
+# La configuración de logging la define la CLI (una librería no debe llamar a basicConfig).
 
 # Expresión regular para eliminar caracteres de control ilegales en XML/Excel (evita error de recuperación de Excel)
 RE_ILLEGAL_XML = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f]')
@@ -23,7 +27,9 @@ RE_ILLEGAL_XML = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f]')
 def sanitize_xml(val):
     """Limpia caracteres de control invisibles que corrompen el XML de Excel."""
     if isinstance(val, str):
-        return RE_ILLEGAL_XML.sub('', val)
+        val = RE_ILLEGAL_XML.sub('', val)
+        if val.startswith('='):
+            val = "'" + val  # evita que el dato se evalúe como fórmula en Excel
     return val
 
 def sanitize_sheet_name(name, default="Hoja"):
@@ -363,50 +369,36 @@ def str_val(v):
     except (ValueError, TypeError):
         return str(v).strip()
 
-def cache_data(cache_file, data):
-    with open(cache_file, 'wb') as f:
-        pickle.dump(data, f)
+HOJAS_REQUERIDAS = ['PVTA_MAT VK13', 'PVTA_FTE VK13', 'CONT_COMPRA TRAOPE', 'PESO_VOL', 'CONT_VTA ZSDD4501']
 
-def load_cached_data(cache_file, source_file=None):
-    if not os.path.exists(cache_file):
-        return None
-    if source_file and os.path.exists(source_file):
-        if os.path.getmtime(source_file) > os.path.getmtime(cache_file):
-            return None
-    with open(cache_file, 'rb') as f:
-        return pickle.load(f)
 
 def cargar_excel(archivo, force_refresh=False):
+    """Lee las hojas requeridas del libro fuente (con caché Parquet validado por tamaño y fecha)."""
     logging.info(f"Cargando archivo Excel: {archivo}")
-    cache_file = f"{archivo}.mci_cache_.pkl"
-    
     if not force_refresh:
-        data = load_cached_data(cache_file, archivo)
+        data = _cache.leer(archivo, HOJAS_REQUERIDAS)
         if data is not None:
             logging.info("Datos cargados desde caché.")
             return data
-            
+
     try:
         xls = pd.ExcelFile(archivo)
     except Exception as e:
         logging.error(f"Error al abrir el archivo Excel: {e}")
-        sys.exit(1)
-        
-    hojas_requeridas = ['PVTA_MAT VK13', 'PVTA_FTE VK13', 'CONT_COMPRA TRAOPE', 'PESO_VOL', 'CONT_VTA ZSDD4501']
-    hojas_disponibles = xls.sheet_names
-    
-    faltantes = [h for h in hojas_requeridas if h not in hojas_disponibles]
+        raise ValueError(f"No se pudo cargar el archivo fuente: {archivo}")
+
+    faltantes = [h for h in HOJAS_REQUERIDAS if h not in xls.sheet_names]
     if faltantes:
         logging.error(f"Faltan hojas en el archivo Excel: {faltantes}")
-        logging.error(f"Hojas disponibles: {hojas_disponibles}")
-        sys.exit(1)
-        
+        logging.error(f"Hojas disponibles: {xls.sheet_names}")
+        raise ValueError(f"Faltan hojas requeridas en el archivo fuente: {faltantes}")
+
     data = {}
-    for hoja in hojas_requeridas:
+    for hoja in HOJAS_REQUERIDAS:
         logging.info(f"Parseando hoja {hoja}...")
         data[hoja] = pd.read_excel(xls, sheet_name=hoja, dtype=str)
-        
-    cache_data(cache_file, data)
+
+    _cache.escribir(archivo, data)
     return data
 
 def normalizar_etiq(texto):
@@ -518,13 +510,37 @@ def parse_txt(archivo_txt):
 # PROCESAMIENTO Y CRUCE UNIFICADO MULTI-CEDIS
 # =============================================================================
 
+class FilaDict(dict):
+    """Fila de solo lectura con la misma interfaz mínima de una Series (``.index``, ``.get``, ``[]``).
+
+    ``DataFrame.loc[clave]`` construye una Series completa en cada consulta y era el
+    principal costo del cruce; con diccionarios la consulta es O(1).
+    """
+    __slots__ = ()
+
+    @property
+    def index(self):
+        return self
+
+
+def _registros(df):
+    """Lista de FilaDict, una por fila (conversión por columnas: ~20x más rápida que to_dict)."""
+    cols = [str(c) for c in df.columns]
+    valores = [df[c].tolist() for c in df.columns]
+    return [FilaDict(zip(cols, fila)) for fila in zip(*valores)]
+
+
+def _a_filas(df):
+    """DataFrame indexado por llave -> {llave: FilaDict}."""
+    return dict(zip(df.index.tolist(), _registros(df)))
+
+
 def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
     logging.info("Cruzando datos y calculando...")
     
     # Cargar Catálogos Maestros de la Jefa (Listado CEDIS y Clientes)
     try:
-        import extraer_catalogos_jefa
-        cat_jefa = extraer_catalogos_jefa.cargar_catalogos()
+        cat_jefa = _catalogos.cargar_catalogos()
         map_cedis_jefa = cat_jefa.get("cedis", {})
         map_destinos_jefa = cat_jefa.get("destinos", {})
         logging.info(f"Catálogos Jefa cargados: {len(map_cedis_jefa)} CEDIS, {len(map_destinos_jefa)} Clientes")
@@ -601,7 +617,7 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         df_pv['Cant. UMB'] = pd.to_numeric(df_pv['Cant. UMB'], errors='coerce')
         df_pv['PV_calc'] = df_pv['Cant. UMB'] / 1000.0
         df_pv['Material'] = df_pv['Material'].apply(str_val)
-        pv_idx = df_pv.drop_duplicates('Material').set_index('Material')
+        pv_idx = _a_filas(df_pv.drop_duplicates('Material').set_index('Material')[['PV_calc', 'Texto de material']])
         
         # TRAOPE: preparación de llaves Concat1 y Concat2
         df_traope['Ship From'] = df_traope['Ship From'].apply(str_val)
@@ -617,18 +633,18 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         df_traope['Concat2'] = df_traope['Ship From'] + '-' + df_traope['Centro'] + '-' + df_traope['Material']
         
         # Índices TRAOPE
-        traope_c1 = df_traope[df_traope['Concat1'] != 'NA'].drop_duplicates('Concat1').set_index('Concat1')
-        traope_c2 = df_traope.drop_duplicates('Concat2').set_index('Concat2')
+        traope_c1 = _a_filas(df_traope[df_traope['Concat1'] != 'NA'].drop_duplicates('Concat1').set_index('Concat1'))
+        traope_c2 = _a_filas(df_traope.drop_duplicates('Concat2').set_index('Concat2'))
         
         # Fletes: SOLO cruce exacto por Concat1
-        flete_c1 = df_flete.drop_duplicates('Concat1').set_index('Concat1')
+        flete_c1 = _a_filas(df_flete.drop_duplicates('Concat1').set_index('Concat1'))
         
         # Contratos de venta: indexados por Ruta A
         if 'Ruta A' in df_contratos.columns:
             df_contratos['Llave_Contrato'] = df_contratos['Ruta A'].apply(str_val)
         else:
             df_contratos['Llave_Contrato'] = 'NA'
-        contratos_idx = df_contratos.drop_duplicates('Llave_Contrato').set_index('Llave_Contrato')
+        contratos_idx = _a_filas(df_contratos.drop_duplicates('Llave_Contrato').set_index('Llave_Contrato'))
         
         # Precios de referencia base por Material para Canteras Propias (promedio ponderado/media)
         precios_ref_mat = df_mp.groupby('Material')['Importe'].mean().to_dict()
@@ -695,6 +711,14 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         t_map_c1 = df_traope.dropna(subset=[col_t_exp]).drop_duplicates('Concat1').set_index('Concat1')[col_t_exp].to_dict() if (col_t_exp and 'Concat1' in df_traope.columns) else {}
         t_map_c2 = df_traope.dropna(subset=[col_t_exp]).drop_duplicates('Concat2').set_index('Concat2')[col_t_exp].to_dict() if (col_t_exp and 'Concat2' in df_traope.columns) else {}
 
+        # Respaldo de PV: 'Peso Vol.' de TRAOPE (TN/M3) para materiales ausentes en PESO_VOL
+        map_mat_pv_traope = {}
+        if 'Peso Vol.' in df_traope.columns:
+            _t_pv = df_traope[['Material', 'Peso Vol.']].copy()
+            _t_pv['Peso Vol.'] = pd.to_numeric(_t_pv['Peso Vol.'], errors='coerce')
+            _t_pv = _t_pv[_t_pv['Peso Vol.'] > 0].drop_duplicates('Material')
+            map_mat_pv_traope = _t_pv.set_index('Material')['Peso Vol.'].to_dict()
+
         # Catálogo de Descripciones de Material de respaldo (TRAOPE y Contratos)
         col_desc_traope = next((c for c in df_traope.columns if 'descrip' in str(c).lower()), None)
         map_mat_desc_traope = {}
@@ -720,7 +744,7 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         # CONSTRUCCIÓN DE LA MATRIZ FILA POR FILA
         # =====================================================================
         filas = []
-        for _, row in df_mp.iterrows():
+        for row in _registros(df_mp):
             c1 = row['Concat1']
             c2 = row['Concat2']
             mat = row['Material']
@@ -729,24 +753,29 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
             dest_str = str(row.get('Destinatario', '')).strip()
             
             # 1. Flete (match exacto)
-            f_row = flete_c1.loc[c1] if c1 in flete_c1.index else None
+            f_row = flete_c1.get(c1)
             
             # 2. PV y Denominación (con respaldo de TRAOPE y Contratos si falta en PESO_VOL)
-            pv_val = pv_idx.loc[mat, 'PV_calc'] if mat in pv_idx.index else None
-            pv_desc = pv_idx.loc[mat, 'Texto de material'] if mat in pv_idx.index else ''
+            _pv_row = pv_idx.get(mat)
+            # np.float64 (no float): el redondeo de numpy difiere del de Python en medios centavos
+            # y las validaciones históricas se calcularon con él.
+            pv_val = np.float64(_pv_row['PV_calc']) if _pv_row is not None else None
+            if pv_val is None or pd.isna(pv_val):
+                pv_val = map_mat_pv_traope.get(mat)
+            pv_desc = _pv_row['Texto de material'] if _pv_row is not None else ''
             if not pv_desc:
                 pv_desc = map_mat_desc_traope.get(mat, '') or map_mat_desc_vta.get(mat, '')
             
             # 3. Contratos de Venta
             llave_co = f"{row['Centro']}-{row['Shipfrom']}-{row['Destinatario']}-{mat}"
-            co_row = contratos_idx.loc[llave_co] if llave_co in contratos_idx.index else None
+            co_row = contratos_idx.get(llave_co)
             
             # 4. TRAOPE (Costo de Compra)
             t_row = None
-            if c1 in traope_c1.index:
-                t_row = traope_c1.loc[c1]
-            elif c2 in traope_c2.index:
-                t_row = traope_c2.loc[c2]
+            if c1 in traope_c1:
+                t_row = traope_c1[c1]
+            elif c2 in traope_c2:
+                t_row = traope_c2[c2]
                 
             # Condición de Expedición con Búsqueda en Cascada Multifuente (Basada en VK13)
             cond_exp = ''
@@ -792,6 +821,9 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
                 
             imp_mp = row['Importe']
             imp_flete = f_row['Importe'] if f_row is not None else None
+            inicio_vig_flete = ''
+            if f_row is not None and 'Inicio Validez' in f_row.index and pd.notna(f_row['Inicio Validez']):
+                inicio_vig_flete = f_row['Inicio Validez']
             clase_cond_flete = ''
             if f_row is not None:
                 c_val = f_row.get('Clase Cond.', '') if hasattr(f_row, 'get') else (f_row['Clase Cond.'] if 'Clase Cond.' in f_row.index else '')
@@ -912,6 +944,7 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
                 'UM Venta': um_venta,
                 'Clase Cond. Flete': clase_cond_flete,
                 'Importe Flete': imp_flete,
+                'Inicio Vigencia Flete': inicio_vig_flete,
                 
                 # DATOS DE COMPRA (TRAOPE) (Cols T a Y)
                 'No. Contrato Compra': contrato_compra,
@@ -1230,9 +1263,35 @@ def construir_dashboard_ejecutivo(wb, df_matriz, cedis_str, fecha_str, filtro_tr
 # ESCRITURA EN EXCEL FORMATEADO Y ORGANIZACIÓN DE HOJAS
 # =============================================================================
 
+def _aplicar_estilo(cell, font, border, fill, alignment, number_format):
+    """Asigna el estilo completo de una celda reutilizando combinaciones ya registradas.
+
+    ``cell.font = ...`` / ``cell.fill = ...`` calculan el hash de cada objeto de estilo en
+    cada asignación (era ~70 % del tiempo de escritura). Aquí se registra cada combinación
+    una vez por libro y luego se copia su StyleArray.
+    """
+    wb = cell.parent.parent
+    cache = wb.__dict__.setdefault('_cemex_estilos', {})
+    clave = (id(font), id(border), id(fill), id(alignment), number_format)
+    hit = cache.get(clave)
+    if hit is None:
+        sa = StyleArray()
+        sa.fontId = wb._fonts.add(font)
+        sa.borderId = wb._borders.add(border)
+        sa.fillId = wb._fills.add(fill) if fill is not None else 0
+        sa.alignmentId = wb._alignments.add(alignment)
+        if number_format in BUILTIN_FORMATS_REVERSE:
+            sa.numFmtId = BUILTIN_FORMATS_REVERSE[number_format]
+        else:
+            sa.numFmtId = wb._number_formats.add(number_format) + BUILTIN_FORMATS_MAX_SIZE
+        hit = (sa, (font, border, fill, alignment))  # se guardan las referencias para que id() no se reutilice
+        cache[clave] = hit
+    cell._style = copy(hit[0])
+
+
 def _poblar_hoja_cliente_final(ws_matriz, df_matriz_sub, sheet_title="Matriz Precios"):
     """Genera la distribución exclusiva de Cliente Final:
-    - 21 columnas comerciales visibles.
+    - 22 columnas comerciales visibles.
     - Columnas confidenciales (códigos de condición, llaves técnicas, contratos internos, auditorías) ELIMINADAS físicamente.
     - Importe MP (Col 13 / M) permanece a la vista.
     - Cero columnas ocultas.
@@ -1256,29 +1315,30 @@ def _poblar_hoja_cliente_final(ws_matriz, df_matriz_sub, sheet_title="Matriz Pre
         ('Importe MP', FILL_VENTA, FONT_BLACK_BOLD, 14),            # 13 (M) [A LA VISTA]
         ('UM Venta', FILL_VENTA, FONT_BLACK_BOLD, 10),              # 14 (N)
         ('Importe Flete', FILL_VENTA, FONT_BLACK_BOLD, 14),         # 15 (O)
+        ('Inicio Vigencia Flete', FILL_VENTA, FONT_BLACK_BOLD, 16), # 16 (P)
         
         # === DATOS DE COMPRA (TRAOPE) (Cols 16 a 20) ===
-        ('Inicio Vigencia Compra', FILL_COSTO, FONT_BLACK_BOLD, 16),# 16 (P)
-        ('Fin Vigencia Compra', FILL_COSTO, FONT_BLACK_BOLD, 16),   # 17 (Q)
+        ('Inicio Vigencia Compra', FILL_COSTO, FONT_BLACK_BOLD, 16),# 17 (Q)
         ('Costo Total TRAOPE', FILL_COSTO, FONT_BLACK_BOLD, 16),    # 18 (R)
         ('Flete Compra', FILL_COSTO, FONT_BLACK_BOLD, 14),          # 19 (S)
         ('MP Compra (Costo Material)', FILL_COSTO, FONT_BLACK_BOLD, 18), # 20 (T)
         
         # === MARGEN MATERIAL (Col 21) ===
-        ('Margen Material (MOP %)', FILL_HEADER, FONT_BLACK_BOLD, 18), # 21 (U)
+        ('UM Compra', FILL_COSTO, FONT_BLACK_BOLD, 12),             # 21 (U)
+        ('Margen Material %', FILL_HEADER, FONT_BLACK_BOLD, 18),    # 22 (V)
     ]
     
     # Fila 1: Grupos Superiores Fusionados
     ws_matriz.merge_cells(start_row=1, start_column=1, end_row=1, end_column=9)
     apply_header_style(ws_matriz.cell(row=1, column=1), "DATOS DE RUTA Y MATERIAL", FILL_NAVY, FONT_WHITE_BOLD)
     
-    ws_matriz.merge_cells(start_row=1, start_column=10, end_row=1, end_column=15)
+    ws_matriz.merge_cells(start_row=1, start_column=10, end_row=1, end_column=16)
     apply_header_style(ws_matriz.cell(row=1, column=10), "DATOS DE VENTA (VK13)", FILL_NAVY, FONT_WHITE_BOLD)
     
-    ws_matriz.merge_cells(start_row=1, start_column=16, end_row=1, end_column=20)
-    apply_header_style(ws_matriz.cell(row=1, column=16), "DATOS DE COMPRA (TRAOPE)", FILL_NAVY, FONT_WHITE_BOLD)
+    ws_matriz.merge_cells(start_row=1, start_column=17, end_row=1, end_column=21)
+    apply_header_style(ws_matriz.cell(row=1, column=17), "DATOS DE COMPRA (TRAOPE)", FILL_NAVY, FONT_WHITE_BOLD)
     
-    apply_header_style(ws_matriz.cell(row=1, column=21), "MARGEN MOP %", FILL_NAVY, FONT_WHITE_BOLD)
+    apply_header_style(ws_matriz.cell(row=1, column=22), "", FILL_NAVY, FONT_WHITE_BOLD)
     
     # Fila 2: Encabezados individuales
     for col_idx, (col_name, fill, font, width) in enumerate(headers_cli, start=1):
@@ -1296,8 +1356,8 @@ def _poblar_hoja_cliente_final(ws_matriz, df_matriz_sub, sheet_title="Matriz Pre
     cols_order = [
         'Sociedad', 'Ship From', 'Nombre SF', 'Centro', 'Desc. Centro',
         'Destino', 'Nombre Destino', 'Material', 'Denominación',
-        'PV', 'Inicio Vigencia', 'Modalidad Venta', 'Importe MP', 'UM Venta', 'Importe Flete',
-        'Inicio Vigencia Compra', 'Fin Vigencia Compra', 'Costo Total TRAOPE', 'Flete Compra', 'MP Compra (Costo Material)',
+        'PV', 'Inicio Vigencia', 'Modalidad Venta', 'Importe MP', 'UM Venta', 'Importe Flete', 'Inicio Vigencia Flete',
+        'Inicio Vigencia Compra', 'Costo Total TRAOPE', 'Flete Compra', 'MP Compra (Costo Material)', 'UM Costo',
         'Margen Material (MOP %)'
     ]
     
@@ -1306,15 +1366,21 @@ def _poblar_hoja_cliente_final(ws_matriz, df_matriz_sub, sheet_title="Matriz Pre
         if c not in df_sub_copy.columns:
             df_sub_copy[c] = None
             
+    fin_vig_lista = (df_sub_copy['Fin Vigencia Compra'].tolist()
+                     if 'Fin Vigencia Compra' in df_sub_copy.columns else [None] * len(df_sub_copy))
     df_out = df_sub_copy[cols_order]
     
     for r_idx, row in enumerate(df_out.itertuples(index=False), start=3):
         soc_val = str(row[0]).strip() if row[0] is not None else ""
-        fin_vig_compra = row[16]
+        fin_vig_compra = fin_vig_lista[r_idx - 3]  # no se muestra, solo alimenta la alerta
         es_expirando = es_proximo_a_vencer(fin_vig_compra) if soc_val in ('7180', '7277') else False
         
         for c_idx, val in enumerate(row, start=1):
             cell = ws_matriz.cell(row=r_idx, column=c_idx)
+            fill = None
+            align = ALIGN_LEFT
+            numfmt = 'General'
+            font = FONT_NORMAL
             try:
                 is_na = pd.isna(val)
             except (TypeError, ValueError):
@@ -1325,46 +1391,46 @@ def _poblar_hoja_cliente_final(ws_matriz, df_matriz_sub, sheet_title="Matriz Pre
                 f_obj = a_fecha_excel(val)
                 if f_obj is not None:
                     cell.value = f_obj
-                    cell.number_format = 'DD/MM/YYYY'
+                    numfmt = 'DD/MM/YYYY'
                 else:
                     cell.value = "" if is_na else sanitize_xml(val)
-                cell.alignment = ALIGN_CENTER
+                align = ALIGN_CENTER
             elif is_na:
                 cell.value = ""
             else:
                 cell.value = sanitize_xml(val)
                 
-            cell.font = FONT_NORMAL
-            cell.border = THIN_BORDER
+            font = FONT_NORMAL
             
             # Formatos numéricos y alineaciones
             # Moneda: Importe MP (13), Importe Flete (15), Costo Total (18), Flete Compra (19), MP Compra (20)
             if c_idx in [13, 15, 18, 19, 20]:
-                cell.number_format = '$#,##0.00'
-                cell.alignment = ALIGN_RIGHT
-            elif c_idx == 21: # Margen MOP % (Col 21)
-                cell.number_format = '0.0%'
-                cell.alignment = ALIGN_RIGHT
+                numfmt = '$#,##0.00'
+                align = ALIGN_RIGHT
+            elif c_idx == 22: # Margen Material % (Col 22)
+                numfmt = '0.0%'
+                align = ALIGN_RIGHT
                 if isinstance(val, (int, float)) and pd.notna(val):
                     if soc_val == '7100':
-                        cell.fill = FILL_WHITE
+                        fill = FILL_WHITE
                     elif val < 0.05:
-                        cell.fill = FILL_RED
+                        fill = FILL_RED
                     elif val > 0.08:
-                        cell.fill = FILL_GREEN
+                        fill = FILL_GREEN
                     else:
-                        cell.fill = FILL_REGIONAL
+                        fill = FILL_REGIONAL
             elif c_idx == 10: # PV (Col 10)
-                cell.number_format = '#,##0.000'
-                cell.alignment = ALIGN_RIGHT
-            elif c_idx in [1, 2, 4, 6, 8, 11, 12, 14, 16, 17]:
-                cell.alignment = ALIGN_CENTER
+                numfmt = '#,##0.000'
+                align = ALIGN_RIGHT
+            elif c_idx in [1, 2, 4, 6, 8, 11, 12, 14, 16, 17, 21]:
+                align = ALIGN_CENTER
             else:
-                cell.alignment = ALIGN_LEFT
+                align = ALIGN_LEFT
                 
             # Alerta Próximo a Vencer en Compra (Cols 16 y 17)
-            if c_idx in [16, 17] and es_expirando:
-                cell.fill = FILL_WARN
+            if c_idx == 17 and es_expirando:
+                fill = FILL_WARN
+            _aplicar_estilo(cell, font, THIN_BORDER, fill, align, numfmt)
 
 
 def poblar_hoja_matriz(ws_matriz, df_matriz_sub, sheet_title="Matriz", es_cliente_final=False):
@@ -1482,6 +1548,10 @@ def poblar_hoja_matriz(ws_matriz, df_matriz_sub, sheet_title="Matriz", es_client
         
         for c_idx, val in enumerate(row, start=1):
             cell = ws_matriz.cell(row=r_idx, column=c_idx)
+            fill = None
+            align = ALIGN_LEFT
+            numfmt = 'General'
+            font = FONT_NORMAL
             try:
                 is_na = pd.isna(val)
             except (TypeError, ValueError):
@@ -1492,79 +1562,114 @@ def poblar_hoja_matriz(ws_matriz, df_matriz_sub, sheet_title="Matriz", es_client
                 f_obj = a_fecha_excel(val)
                 if f_obj is not None:
                     cell.value = f_obj
-                    cell.number_format = 'DD/MM/YYYY'
+                    numfmt = 'DD/MM/YYYY'
                 else:
                     cell.value = "" if is_na else sanitize_xml(val)
-                cell.alignment = ALIGN_CENTER
+                align = ALIGN_CENTER
             elif is_na:
                 cell.value = ""
             else:
                 cell.value = sanitize_xml(val)
                 
-            cell.font = FONT_NORMAL
-            cell.border = THIN_BORDER
+            font = FONT_NORMAL
             
             # Formatos numéricos y alineaciones
             # Moneda: Importe MP (17), Importe Flete (20), Costo Total (24), Flete Compra (25), MP Compra (26), Val 1 (31), Val 2 (32), Precio Contrato (36)
             if c_idx in [17, 20, 24, 25, 26, 31, 32, 36]: 
-                cell.number_format = '$#,##0.00'
-                cell.alignment = ALIGN_RIGHT
+                numfmt = '$#,##0.00'
+                align = ALIGN_RIGHT
             elif c_idx == 27: # Margen MOP % (Col AA)
-                cell.number_format = '0.0%'
-                cell.alignment = ALIGN_RIGHT
+                numfmt = '0.0%'
+                align = ALIGN_RIGHT
                 if isinstance(val, (int, float)) and pd.notna(val):
                     if soc_val == '7100':
-                        cell.fill = FILL_WHITE
+                        fill = FILL_WHITE
                     elif val < 0.05:
-                        cell.fill = FILL_RED
+                        fill = FILL_RED
                     elif val > 0.08:
-                        cell.fill = FILL_GREEN
+                        fill = FILL_GREEN
                     else:
-                        cell.fill = FILL_REGIONAL
+                        fill = FILL_REGIONAL
             elif c_idx == 12: # PV (Col L)
-                cell.number_format = '#,##0.000'
-                cell.alignment = ALIGN_RIGHT
+                numfmt = '#,##0.000'
+                align = ALIGN_RIGHT
             elif c_idx in [3, 4, 6, 8, 10, 13, 14, 15, 16, 18, 19, 21, 22, 23, 28, 29, 30, 33, 34, 35]:
-                cell.alignment = ALIGN_CENTER
+                align = ALIGN_CENTER
             else:
-                cell.alignment = ALIGN_LEFT
+                align = ALIGN_LEFT
                 
             # Alerta Próximo a Vencer en Contratos de Compra Terceros (Cols 22 y 23)
             if c_idx in [22, 23] and es_expirando:
-                cell.fill = FILL_WARN
+                fill = FILL_WARN
                 
             # Alertas de Gobernanza (Col 30)
             if c_idx == 30 and isinstance(val, str):
                 if 'Champion' in val:
-                    cell.fill = FILL_GREEN
+                    fill = FILL_GREEN
                 elif 'Regional' in val:
-                    cell.fill = FILL_REGIONAL
+                    fill = FILL_REGIONAL
                 elif 'Alerta' in val or 'Nacional' in val:
-                    cell.fill = FILL_RED
-                    cell.font = FONT_BLACK_BOLD
+                    fill = FILL_RED
+                    font = FONT_BLACK_BOLD
                     
             # Semáforo (Col 33)
             if c_idx == 33 and isinstance(val, str):
                 if val in ('SIN_FLETE', 'SIN_PV', 'SIN_COSTO', 'SIN_MP'):
-                    cell.fill = FILL_ORANGE
+                    fill = FILL_ORANGE
                 elif val == 'DIFERENCIA':
-                    cell.fill = FILL_WARN
+                    fill = FILL_WARN
                 elif val == 'ALERTA_MARGEN':
-                    cell.fill = FILL_RED
-                    cell.font = FONT_BLACK_BOLD
+                    fill = FILL_RED
+                    font = FONT_BLACK_BOLD
                 elif val == 'DISCREPANCIA_ORG':
-                    cell.fill = FILL_RED
+                    fill = FILL_RED
                 elif val == 'OK':
-                    cell.fill = FILL_GREEN
+                    fill = FILL_GREEN
                     
             # Validación 2 amarilla si abs > 1 (Col 32) (Exclusivo para Filiales 7100)
             if c_idx == 32 and isinstance(val, (int, float)) and pd.notna(val):
                 if abs(val) > 1 and soc_val == '7100':
-                    cell.fill = FILL_WARN
+                    fill = FILL_WARN
+            _aplicar_estilo(cell, font, THIN_BORDER, fill, align, numfmt)
 
 
+RE_CODIGO_CEDIS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,19}')
 
-def escribir_excel(df_matriz, cedis=None, out_dir=None, raw_data_frames=None, filtro_traope='2024', formato_hojas='consolidado', generar_master=True, generar_cliente=True, exportar_powerbi=True):
+
+def validar_codigo_cedis(codigo):
+    """Los códigos de CEDIS se usan como nombre de archivo/carpeta: solo alfanuméricos, '_' y '-'."""
+    if not isinstance(codigo, str) or not RE_CODIGO_CEDIS.fullmatch(codigo):
+        raise ValueError(f'Código de CEDIS no válido para archivo: {codigo!r}')
+    return codigo
+
+
+def _resolver_workers(workers, n_tareas):
+    if workers is None:
+        cpus = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+        workers = min(cpus, 4)
+    return max(1, min(int(workers), n_tareas))
+
+
+def _generar_cedis(tarea):
+    """Escribe las versiones de un CEDIS. Devuelve (centro, None) o (centro, mensaje_de_error)."""
+    centro, df_centro, versiones, destino, filtro_traope = tarea
+    try:
+        for version, master, cliente in versiones:
+            carpeta = os.path.join(destino, version)
+            archivo = escribir_excel(
+                df_centro, cedis=[centro], out_dir=carpeta,
+                filtro_traope=filtro_traope, formato_hojas='consolidado',
+                generar_master=master, generar_cliente=cliente,
+                exportar_powerbi=False,
+            )
+            if archivo:
+                os.replace(archivo, os.path.join(carpeta, f'{centro}.xlsx'))
+        return centro, None
+    except Exception as exc:  # se reporta y se continúa con los demás CEDIS
+        return centro, f'{type(exc).__name__}: {exc}'
+
+
+def escribir_excel(df_matriz, cedis=None, out_dir=None, raw_data_frames=None, filtro_traope='2024', formato_hojas='consolidado', generar_master=True, generar_cliente=True, exportar_powerbi=True, progreso=None, workers=None):
     """
     Genera el archivo Excel corporativo CEMEX optimizado con Dashboard y distribución de hojas seleccionada.
     Soporta generación de Versión Master (interna), Versión Cliente Final y Dataset para Power BI.
@@ -1573,6 +1678,55 @@ def escribir_excel(df_matriz, cedis=None, out_dir=None, raw_data_frames=None, fi
         logging.error("DataFrame vacío, no se generará Excel.")
         return None
         
+    if formato_hojas == 'archivos_por_cedis':
+        destino = os.path.abspath(out_dir or os.path.join(os.getcwd(), 'output'))
+        os.makedirs(destino, exist_ok=True)
+        centros = df_matriz['Centro'].astype('string').str.strip()
+        lista_centros = [c for c in sorted(centros.dropna().unique()) if c]
+        for centro in lista_centros:
+            validar_codigo_cedis(centro)
+        versiones = []
+        if generar_master:
+            versiones.append(('Master', True, False))
+        if generar_cliente:
+            versiones.append(('ClienteFinal', False, True))
+
+        tareas = [
+            (centro, df_matriz.loc[centros.eq(centro).fillna(False)].copy(), versiones, destino, filtro_traope)
+            for centro in lista_centros
+        ]
+        n_workers = _resolver_workers(workers, len(tareas))
+        logging.info(f"Generando {len(tareas)} CEDIS x {len(versiones)} versión(es) con {n_workers} proceso(s)")
+        fallos = []
+
+        def _registrar(numero, resultado):
+            centro, error = resultado
+            if progreso:
+                progreso(f'CEDIS {centro} ({numero}/{len(tareas)})')
+            if error:
+                logging.error(f"CEDIS {centro}: {error}")
+                fallos.append((centro, error))
+
+        if n_workers <= 1:
+            for numero, tarea in enumerate(tareas, 1):
+                _registrar(numero, _generar_cedis(tarea))
+        else:
+            from concurrent.futures import ProcessPoolExecutor, as_completed
+            with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                futuros = [pool.submit(_generar_cedis, t) for t in tareas]
+                for numero, fut in enumerate(as_completed(futuros), 1):
+                    _registrar(numero, fut.result())
+        if fallos:
+            detalle = '; '.join(f'{c}: {e}' for c, e in sorted(fallos))
+            raise RuntimeError(f"Fallaron {len(fallos)} de {len(tareas)} CEDIS -> {detalle}")
+        if exportar_powerbi:
+            escribir_excel(
+                df_matriz, cedis=cedis, out_dir=os.path.join(destino, 'PowerBI'),
+                filtro_traope=filtro_traope, formato_hojas='consolidado',
+                generar_master=False, generar_cliente=False, exportar_powerbi=True,
+            )
+        return destino
+
     fecha_dt = datetime.now()
     fecha_str = fecha_dt.strftime('%Y%m%d_%H%M%S')
     fecha_legible = fecha_dt.strftime('%d/%m/%Y %H:%M')
@@ -1609,11 +1763,7 @@ def escribir_excel(df_matriz, cedis=None, out_dir=None, raw_data_frames=None, fi
     
     tag_ft_file = "C2029" if str(filtro_traope).strip() == '2029' else "C2024"
     if out_dir is None:
-        if getattr(sys, 'frozen', False):
-            script_dir = os.path.dirname(os.path.abspath(sys.executable))
-        else:
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-        out_dir = os.path.join(script_dir, "_salidas_integradas")
+        out_dir = os.path.join(os.getcwd(), "output")
     os.makedirs(out_dir, exist_ok=True)
     
     archivos_generados = []
@@ -1759,7 +1909,7 @@ def escribir_excel(df_matriz, cedis=None, out_dir=None, raw_data_frames=None, fi
             
             # Generar / Actualizar proyecto completo Power BI (.pbip)
             try:
-                import build_powerbi_pbip
+                from . import powerbi as build_powerbi_pbip
                 pbip_proj_dir = os.path.join(out_dir, "PowerBI_Project")
                 pbip_path = build_powerbi_pbip.crear_proyecto_pbip(pbip_proj_dir, pbi_file)
                 archivos_generados.append(pbip_path)
@@ -1803,6 +1953,7 @@ def publicar_matrices_champions(df_matriz, ruta_compartida, cedis_list=None, sub
     total_rutas = 0
     
     for c in centros:
+        validar_codigo_cedis(c)
         df_c = df_matriz[df_matriz['Centro'].astype(str).str.strip().str.upper() == c]
         if df_c.empty:
             continue
@@ -1855,86 +2006,3 @@ def publicar_matrices_champions(df_matriz, ruta_compartida, cedis_list=None, sub
         'manifiesto': manifest_path,
         'rutas_por_cedis': rutas_por_cedis
     }
-
-# =============================================================================
-# CLI Y EJECUCIÓN
-# =============================================================================
-
-def main():
-    parser = argparse.ArgumentParser(description="Orquestador Unificado CEMEX Matriz Ventas y Gobernanza")
-    parser.add_argument('--fuente', type=str, help="Ruta al archivo Excel .xlsm (Modo A)")
-    parser.add_argument('--mp', type=str, help="Ruta al archivo TXT de Material (Modo B)")
-    parser.add_argument('--flete', type=str, help="Ruta al archivo TXT de Flete (Modo B)")
-    parser.add_argument('--cedis', nargs='*', default=None, help="Uno o varios centros CEDIS (ej. D836 D838 DW66 o TODOS)")
-    parser.add_argument(
-        '--filtro-traope',
-        type=str,
-        default='2024',
-        choices=['2024', '2029', 'todos'],
-        help="Filtro de vigencia para contratos TRAOPE: '2024' (Vigencia >= 2024, recomendado), '2029' (Vigencia >= 2029), 'todos' (sin filtro)"
-    )
-    parser.add_argument(
-        '--formato-hojas',
-        type=str,
-        default='consolidado',
-        choices=['consolidado', 'por_cedis', 'por_sociedad', 'hibrido'],
-        help="Organización de pestañas en Excel: 'consolidado' (1 sola hoja), 'por_cedis' (pestaña por CEDIS), 'por_sociedad' (pestaña por sociedad), 'hibrido' (global + por cedis)"
-    )
-    if getattr(sys, 'frozen', False):
-        script_dir = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-    default_out = os.path.join(script_dir, "_salidas_integradas")
-    parser.add_argument('--output', type=str, default=default_out, help="Carpeta de salida")
-    parser.add_argument('--refresh-cache', action='store_true', help="Ignorar caché y reprocesar el Excel")
-    parser.add_argument('--publicar-champions', type=str, default=None, help="Ruta a carpeta compartida para publicar matrices por CEDIS")
-    
-    args = parser.parse_args()
-    
-    if len(sys.argv) == 1:
-        parser.print_help()
-        sys.exit(0)
-        
-    inicio = time.time()
-        
-    if args.fuente:
-        files = glob.glob(args.fuente)
-        if not files:
-            logging.error(f"No se encontró el archivo: {args.fuente}")
-            sys.exit(1)
-        fuente = files[0]
-        
-        data_raw = cargar_excel(fuente, force_refresh=args.refresh_cache)
-        df_matriz, df_mp, df_flete, df_traope, df_contratos = procesar_datos(
-            data_raw, cedis=args.cedis, modo_a=True, filtro_traope=args.filtro_traope
-        )
-        escribir_excel(
-            df_matriz,
-            cedis=args.cedis,
-            out_dir=args.output,
-            raw_data_frames=[df_mp, df_flete, df_traope, df_contratos],
-            filtro_traope=args.filtro_traope,
-            formato_hojas=args.formato_hojas
-        )
-        if args.publicar_champions:
-            publicar_matrices_champions(df_matriz, args.publicar_champions, cedis_list=args.cedis)
-    elif args.mp and args.flete:
-        df_mp = parsear_txt(args.mp)
-        df_flete = parsear_txt(args.flete)
-        df_matriz = cruzar_todo(df_mp, df_flete, None, None, None, cedis=args.cedis, modo_a=False)
-        escribir_excel(
-            df_matriz,
-            cedis=args.cedis,
-            out_dir=args.output,
-            raw_data_frames=[df_mp, df_flete, None, None],
-            filtro_traope=args.filtro_traope,
-            formato_hojas=args.formato_hojas
-        )
-    else:
-        logging.error("Debe proveer --fuente (Modo A) o --mp y --flete (Modo B)")
-        
-    logging.info(f"Listo en {time.time() - inicio:.2f}s")
-
-if __name__ == "__main__":
-    main()
-

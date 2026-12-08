@@ -407,6 +407,13 @@ class LanzadorCEMEXApp:
         )
         rb_fmt4.grid(row=1, column=1, sticky="w", pady=1)
 
+        tk.Radiobutton(
+            grid_fmt, text="Archivo Excel separado por CEDIS",
+            variable=self.formato_hojas_var, value="archivos_por_cedis",
+            font=FONT_BODY, bg=CLR_BG, fg=CLR_TEXT,
+            activebackground=CLR_BG, selectcolor=CLR_WHITE, cursor="hand2"
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=1)
+
         # 9. ENTREGABLES A GENERAR (MASTER, CLIENTE FINAL, POWER BI)
         frame_ent = tk.LabelFrame(main_frame, text="  Entregables y Reportes a Generar:  ", font=FONT_BOLD, fg=CLR_TEXT, bg=CLR_BG, padx=8, pady=2, relief="groove")
         frame_ent.pack(fill="x", pady=(2, 2))
@@ -704,6 +711,11 @@ class LanzadorCEMEXApp:
         self.lbl_status.pack(pady=(0, 4), before=self.btn_generar)
         self.lbl_status.config(text=f"Procesando {txt_cedis}...")
 
+        self.opciones_generacion = (
+            self.filtro_traope_var.get(), self.formato_hojas_var.get(),
+            self.gen_master_var.get(), self.gen_cliente_var.get(), self.gen_pbi_var.get()
+        )
+
         # Ejecutar procesamiento en un hilo secundario para no congelar la UI
         hilo = threading.Thread(target=self.ejecutar_motor, args=(arg_cedis,), daemon=True)
         hilo.start()
@@ -712,13 +724,17 @@ class LanzadorCEMEXApp:
         out_dir = os.path.join(self.base_dir, "_salidas_integradas")
         os.makedirs(out_dir, exist_ok=True)
         
-        filtro_sel = self.filtro_traope_var.get()
-        fmt_sel = self.formato_hojas_var.get()
-        g_master = self.gen_master_var.get()
-        g_cli = self.gen_cliente_var.get()
-        g_pbi = self.gen_pbi_var.get()
-        
+        area_local = None
         try:
+            filtro_sel, fmt_sel, g_master, g_cli, g_pbi = self.opciones_generacion
+            cfg = self.cfg_compartida.get('onedrive_matrices', {})
+            publicar = fmt_sel == 'archivos_por_cedis' and cfg.get('habilitado')
+            if publicar:
+                import tempfile
+                base_local = os.path.join(os.environ['LOCALAPPDATA'], 'CEMEXMatrices')
+                os.makedirs(base_local, exist_ok=True)
+                area_local = tempfile.TemporaryDirectory(prefix='generacion_', dir=base_local)
+                out_dir = area_local.name
             # 1. Cargar datos maestros (usa caché rápido)
             data_raw = matriz_integrada.cargar_excel(self.source_file, force_refresh=False)
             
@@ -731,14 +747,39 @@ class LanzadorCEMEXApp:
             archivo_generado = matriz_integrada.escribir_excel(
                 df_matriz, arg_cedis, out_dir, [df_mp, df_flete, df_traope, df_contratos],
                 filtro_traope=filtro_sel, formato_hojas=fmt_sel,
-                generar_master=g_master, generar_cliente=g_cli, exportar_powerbi=g_pbi
+                generar_master=g_master, generar_cliente=g_cli, exportar_powerbi=g_pbi,
+                progreso=lambda texto: self.root.after(0, lambda t=texto: self.lbl_status.config(text=t))
             )
             
             # Notificar éxito a la UI principal
+            if publicar:
+                from sincronizar_onedrive import sincronizar
+                from datetime import datetime
+                destino = cfg.get('destino', '')
+                if not destino or not os.path.isdir(destino):
+                    raise ValueError('La carpeta OneDrive configurada no existe.')
+                registros = os.path.join(base_local, 'registros')
+                os.makedirs(registros, exist_ok=True)
+                filas = []
+                for version, activa in [('ClienteFinal', g_cli), ('Master', g_master)]:
+                    if not activa:
+                        continue
+                    carpeta_final = os.path.join(destino, version)
+                    os.makedirs(carpeta_final, exist_ok=True)
+                    registro = os.path.join(registros, version + '_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.csv')
+                    filas.extend(sincronizar(os.path.join(out_dir, version), carpeta_final, registro))
+                errores = sum(f[2] == 'error' for f in filas)
+                self.root.after(0, lambda n=len(filas), e=errores, r=registros: messagebox.showinfo(
+                    'Actualizacion local OneDrive', f'Procesados: {n}. Errores: {e}.\nRegistros locales: {r}'))
+                archivo_generado = destino
+
             self.root.after(0, self.finalizar_exito, archivo_generado)
             
         except Exception as e:
             self.root.after(0, self.finalizar_error, str(e))
+        finally:
+            if area_local is not None:
+                area_local.cleanup()
 
     def iniciar_publicacion_champions(self):
         if self.is_processing:

@@ -1,5 +1,27 @@
-*.exe
+# --- Python
 __pycache__/
 *.pyc
-build_tmp/
-_salidas_integradas/
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+
+# --- Datos y resultados (confidenciales: no versionar)
+output/
+data/*.xlsm
+data/*.xlsx
+data/catalogos_maestros.json
+data/.cache/
+data/.backup/
+.cache/
+.backup/
+
+# --- Configuración local, logs y secretos
+config/config.json
+logs/
+*.log
+.env
+*.pkl
+*.exe
+*.bak

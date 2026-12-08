@@ -1,0 +1,5 @@
+ARCHIVADO. No se mantiene.
+
+Contiene la interfaz gráfica anterior (Tkinter). Fue reemplazada por la CLI `cemex-matriz`
+(ver README.md). Los archivos de esta carpeta ya no funcionan tal cual porque el motor se
+movió al paquete `src/cemex_matriz`. Se conservan solo como referencia de la interfaz previa.

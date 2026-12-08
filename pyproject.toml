@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cemex-matriz"
+version = "2.0.0"
+description = "CEMEX Agregados: generador de matrices de precios y gobernanza (CLI)"
+requires-python = ">=3.11"
+dependencies = [
+  "pandas>=3.0.3,<3.1",
+  "numpy>=2.5,<2.6",
+  "openpyxl>=3.1.5,<3.2",
+  "pyarrow>=25.0,<26",
+]
+
+[project.optional-dependencies]
+sync = ["pywin32>=312; sys_platform == 'win32'", "psutil>=7.2"]
+dev = ["pytest>=8", "bandit>=1.8", "pip-audit>=2.9"]
+
+[project.scripts]
+cemex-matriz = "cemex_matriz.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

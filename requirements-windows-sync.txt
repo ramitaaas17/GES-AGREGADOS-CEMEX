@@ -1,0 +1,4 @@
+# Extras SOLO para Windows con Excel instalado (comando `sync` con Snowflake).
+-r requirements.txt
+pywin32>=312; sys_platform == "win32"
+psutil>=7.2
