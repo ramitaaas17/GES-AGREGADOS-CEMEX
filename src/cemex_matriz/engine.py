@@ -299,7 +299,8 @@ def eval_semaforo(row):
     """
     Semáforo de inconsistencias operativas y cumplimiento de negocio:
     - SIN_MP: falta precio de venta de material
-    - SIN_FLETE: en modalidad entregada (1 Entregado / 4 Entrega directa), no se encontró flete
+    - SIN_FLETE: VK13 tiene registro de flete en modalidad entregada (1 Entregado / 4 Entrega directa) pero con importe vacío o $0
+    - DISC_COND_EXP: la Cond. de Expedición del contrato de venta (1/2/4) difiere de la derivada de VK13
     - SIN_COSTO: en trading, no se encontró orden de compra
     - SIN_PV: falta factor de peso volumétrico
     - DIFERENCIA: desviación mayor a $1 entre costo real y teórico (exclusivo para 7100 filiales al costo)
@@ -320,6 +321,10 @@ def eval_semaforo(row):
     if cond_exp in ('1', '01', '4', '04') or modalidad in ('Entregado', 'Entrega directa'):
         if pd.isna(flete) or flete is None or flete <= 0:
             return 'SIN_FLETE'
+    
+    # Contrato de venta con condición de expedición distinta a la de VK13 (1/2/4)
+    if bool(row.get('Disc Cond Exp', False)):
+        return 'DISC_COND_EXP'
             
     tipo_op = row.get('Tipo Operación', '')
     sociedad = str(row.get('Sociedad', '')).strip()
@@ -556,16 +561,33 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         df_pv = data['PESO_VOL'].copy()
         df_contratos = data['CONT_VTA ZSDD4501'].copy()
         
-        # Filtros de vigencia abierta
+        # Filtros de vigencia para Tarifas VK13 (acepta vigencias abiertas 99991231 y tarifas vigentes en el año en curso)
+        hoy_num = int(datetime.now().strftime("%Y%m%d"))
+        corte_vk13 = 99991231 if str(filtro_traope).strip() == '2029' else hoy_num
+
         df_mp['Valido a_num'] = pd.to_numeric(df_mp['Valido a'], errors='coerce')
-        df_mp = df_mp[df_mp['Valido a_num'] >= 99991231]
+        df_mp['Modif_num'] = pd.to_numeric(df_mp.get('Modif_Date'), errors='coerce').fillna(0)
+        df_mp = df_mp[df_mp['Valido a_num'] >= corte_vk13].sort_values(
+            by=['Valido a_num', 'Modif_num'], ascending=[False, False]
+        )
         
         df_flete['Fin Validez_num'] = pd.to_numeric(df_flete['Fin Validez'], errors='coerce')
-        df_flete = df_flete[df_flete['Fin Validez_num'] >= 99991231]
+        df_flete['Modif_num'] = pd.to_numeric(df_flete.get('Modif_Date'), errors='coerce').fillna(0)
+        df_flete = df_flete[df_flete['Fin Validez_num'] >= corte_vk13].sort_values(
+            by=['Fin Validez_num', 'Modif_num'], ascending=[False, False]
+        )
         
         if 'Validez a' in df_traope.columns:
             df_traope['Validez a_str'] = df_traope['Validez a'].astype(str).str.split('.').str[0].str.replace('-', '').str.replace('.', '')
             df_traope['Validez a_num'] = pd.to_numeric(df_traope['Validez a_str'], errors='coerce')
+            df_traope['Valido de_num'] = pd.to_numeric(
+                df_traope.get('Válido de', pd.Series('', index=df_traope.index)).astype(str).str.split('.').str[0].str.replace('-', '').str.replace('.', ''),
+                errors='coerce'
+            ).fillna(0)
+            df_traope['Modif_num'] = pd.to_numeric(
+                df_traope.get('Modif_Date', pd.Series('', index=df_traope.index)).astype(str).str.split('.').str[0].str.replace('-', '').str.replace('.', ''),
+                errors='coerce'
+            ).fillna(0)
             
             # Opción configurable de vigencia de contratos TRAOPE
             if str(filtro_traope).strip() == '2029':
@@ -578,11 +600,24 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
                 # Contratos (Vigencia >= 2024) [Recomendado]
                 df_traope = df_traope[(df_traope['Validez a_num'] >= 20240101) | (df_traope['Validez a_num'].isna())]
                 
-            df_traope = df_traope.sort_values(by='Validez a_num', ascending=False)
+            df_traope = df_traope.sort_values(
+                by=['Validez a_num', 'Modif_num', 'Valido de_num'], ascending=[False, False, False]
+            )
             
         if 'Fecha Fin validez' in df_contratos.columns:
             df_contratos['Fecha Fin validez_num'] = pd.to_numeric(df_contratos['Fecha Fin validez'], errors='coerce')
-            df_contratos = df_contratos[df_contratos['Fecha Fin validez_num'] >= 20291231]
+            df_contratos['Fecha Inicio_num'] = pd.to_numeric(df_contratos.get('Fecha Inicio validez'), errors='coerce').fillna(0)
+            df_contratos['Fecha Creacion_num'] = pd.to_numeric(df_contratos.get('Fecha Creación'), errors='coerce').fillna(0)
+            if str(filtro_traope).strip() == '2029':
+                df_contratos = df_contratos[df_contratos['Fecha Fin validez_num'] >= 20291231]
+            elif str(filtro_traope).strip() == 'todos':
+                pass
+            else:
+                df_contratos = df_contratos[(df_contratos['Fecha Fin validez_num'] >= 20240101) | (df_contratos['Fecha Fin validez_num'].isna())]
+            df_contratos = df_contratos.sort_values(
+                by=['Fecha Fin validez_num', 'Fecha Inicio_num', 'Fecha Creacion_num'],
+                ascending=[False, False, False]
+            )
             
         # Normalización de llaves
         for df in [df_mp, df_flete]:
@@ -613,9 +648,14 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         df_mp['Importe'] = pd.to_numeric(df_mp['Importe'], errors='coerce')
         df_flete['Importe'] = pd.to_numeric(df_flete['Importe'], errors='coerce')
         
-        # PV: convertir kg/m3 a TN
+        # PV: convertir Cant. UMB / Cant. UMA respetando la base real de SAP (ej. 1000, 100, 1)
         df_pv['Cant. UMB'] = pd.to_numeric(df_pv['Cant. UMB'], errors='coerce')
-        df_pv['PV_calc'] = df_pv['Cant. UMB'] / 1000.0
+        if 'Cant. UMA' in df_pv.columns:
+            cant_uma_num = pd.to_numeric(df_pv['Cant. UMA'], errors='coerce')
+            base_uma = cant_uma_num.where((cant_uma_num > 0) & (cant_uma_num <= 10000), 1000.0)
+        else:
+            base_uma = 1000.0
+        df_pv['PV_calc'] = (df_pv['Cant. UMB'] / base_uma).round(4)
         df_pv['Material'] = df_pv['Material'].apply(str_val)
         pv_idx = _a_filas(df_pv.drop_duplicates('Material').set_index('Material')[['PV_calc', 'Texto de material']])
         
@@ -639,11 +679,20 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         # Fletes: SOLO cruce exacto por Concat1
         flete_c1 = _a_filas(df_flete.drop_duplicates('Concat1').set_index('Concat1'))
         
-        # Contratos de venta: indexados por Ruta A
+        # Contratos de venta: indexados por Ruta A y Ruta B (Ruta A + Condición de Expedición)
         if 'Ruta A' in df_contratos.columns:
             df_contratos['Llave_Contrato'] = df_contratos['Ruta A'].apply(str_val)
         else:
             df_contratos['Llave_Contrato'] = 'NA'
+
+        def norm_cond(v):
+            s = str_val(v)
+            return s.lstrip('0') if s else ''
+
+        col_cond_cto = next((c for c in df_contratos.columns if 'exp' in str(c).lower()), None)
+        df_contratos['Cond_Cto'] = df_contratos[col_cond_cto].apply(norm_cond) if col_cond_cto else ''
+        df_contratos['Llave_Contrato_B'] = df_contratos['Llave_Contrato'] + '-' + df_contratos['Cond_Cto']
+        contratos_idx_b = _a_filas(df_contratos.drop_duplicates('Llave_Contrato_B').set_index('Llave_Contrato_B'))
         contratos_idx = _a_filas(df_contratos.drop_duplicates('Llave_Contrato').set_index('Llave_Contrato'))
         
         # Precios de referencia base por Material para Canteras Propias (promedio ponderado/media)
@@ -712,12 +761,13 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
         t_map_c2 = df_traope.dropna(subset=[col_t_exp]).drop_duplicates('Concat2').set_index('Concat2')[col_t_exp].to_dict() if (col_t_exp and 'Concat2' in df_traope.columns) else {}
 
         # Respaldo de PV: 'Peso Vol.' de TRAOPE (TN/M3) para materiales ausentes en PESO_VOL
+        col_pv_traope = next((c for c in df_traope.columns if 'peso vol' in str(c).lower()), None)
         map_mat_pv_traope = {}
-        if 'Peso Vol.' in df_traope.columns:
-            _t_pv = df_traope[['Material', 'Peso Vol.']].copy()
-            _t_pv['Peso Vol.'] = pd.to_numeric(_t_pv['Peso Vol.'], errors='coerce')
-            _t_pv = _t_pv[_t_pv['Peso Vol.'] > 0].drop_duplicates('Material')
-            map_mat_pv_traope = _t_pv.set_index('Material')['Peso Vol.'].to_dict()
+        if col_pv_traope:
+            _t_pv = df_traope[['Material', col_pv_traope]].copy()
+            _t_pv[col_pv_traope] = pd.to_numeric(_t_pv[col_pv_traope], errors='coerce')
+            _t_pv = _t_pv[_t_pv[col_pv_traope] > 0].drop_duplicates('Material')
+            map_mat_pv_traope = _t_pv.set_index('Material')[col_pv_traope].to_dict()
 
         # Catálogo de Descripciones de Material de respaldo (TRAOPE y Contratos)
         col_desc_traope = next((c for c in df_traope.columns if 'descrip' in str(c).lower()), None)
@@ -760,15 +810,33 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
             # np.float64 (no float): el redondeo de numpy difiere del de Python en medios centavos
             # y las validaciones históricas se calcularon con él.
             pv_val = np.float64(_pv_row['PV_calc']) if _pv_row is not None else None
-            if pv_val is None or pd.isna(pv_val):
-                pv_val = map_mat_pv_traope.get(mat)
+            if pv_val is None or pd.isna(pv_val) or pv_val <= 0:
+                _pv_t = map_mat_pv_traope.get(mat)
+                pv_val = np.float64(_pv_t) if (_pv_t is not None and pd.notna(_pv_t) and _pv_t > 0) else None
             pv_desc = _pv_row['Texto de material'] if _pv_row is not None else ''
             if not pv_desc:
                 pv_desc = map_mat_desc_traope.get(mat, '') or map_mat_desc_vta.get(mat, '')
             
-            # 3. Contratos de Venta
+            # Condición de Expedición tomada SOLO de VK13 (sin cascada a TRAOPE ni a contratos de venta):
+            #   - Ruta con registro de flete en VK13 -> condición del flete (1 Entregado / 4 Entrega directa; vacío => 1)
+            #   - Ruta SIN registro de flete en VK13 -> 2 Recogido
+            if f_row is not None:
+                cond_vk13 = ''
+                if col_f_exp and col_f_exp in f_row.index and pd.notna(f_row[col_f_exp]):
+                    cond_vk13 = norm_cond(f_row[col_f_exp])
+                if cond_vk13 not in ('1', '2', '4'):
+                    cond_vk13 = '1'
+            else:
+                cond_vk13 = '2'
+            
+            # 3. Contratos de Venta: primero Ruta B (4 llaves + Cond. Exp. de VK13); si no hay, Ruta A (4 llaves) más reciente
             llave_co = f"{row['Centro']}-{row['Shipfrom']}-{row['Destinatario']}-{mat}"
-            co_row = contratos_idx.get(llave_co)
+            llave_co_b = f"{llave_co}-{cond_vk13}"
+            co_row = contratos_idx_b.get(llave_co_b)
+            if co_row is None:
+                co_row = contratos_idx.get(llave_co)
+            cond_cto = norm_cond(co_row['Cond_Cto']) if (co_row is not None and 'Cond_Cto' in co_row.index) else ''
+            disc_cond_exp = bool(co_row is not None and cond_cto and cond_cto != cond_vk13)
             
             # 4. TRAOPE (Costo de Compra)
             t_row = None
@@ -777,26 +845,8 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
             elif c2 in traope_c2:
                 t_row = traope_c2[c2]
                 
-            # Condición de Expedición con Búsqueda en Cascada Multifuente (Basada en VK13)
-            cond_exp = ''
-            if f_row is not None and col_f_exp and col_f_exp in f_row.index and pd.notna(f_row[col_f_exp]):
-                cond_exp = str(f_row[col_f_exp]).strip()
-            elif co_row is not None and col_v_exp and col_v_exp in co_row.index and pd.notna(co_row[col_v_exp]):
-                cond_exp = str(co_row[col_v_exp]).strip()
-            elif t_row is not None and col_t_exp and col_t_exp in t_row.index and pd.notna(t_row[col_t_exp]):
-                cond_exp = str(t_row[col_t_exp]).strip()
-            elif c1 in f_map_c1:
-                cond_exp = str(f_map_c1[c1]).strip()
-            elif c1 in v_map_c1:
-                cond_exp = str(v_map_c1[c1]).strip()
-            elif c1 in t_map_c1:
-                cond_exp = str(t_map_c1[c1]).strip()
-            elif c2 in f_map_c2:
-                cond_exp = str(f_map_c2[c2]).strip()
-            elif c2 in v_map_c2:
-                cond_exp = str(v_map_c2[c2]).strip()
-            elif c2 in t_map_c2:
-                cond_exp = str(t_map_c2[c2]).strip()
+            # Condición de Expedición: únicamente la derivada de VK13 (ver bloque anterior), sin cascada
+            cond_exp = cond_vk13
                 
             # Nombres de Ship From y Descripción de Centro con catálogo maestro global
             nombre_sf = ''
@@ -830,19 +880,14 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
                 clase_cond_flete = str(c_val).strip() if pd.notna(c_val) and str(c_val).strip().lower() not in ('nan', 'none') else ''
             um_venta = row.get('Unidad', '')
             
-            # Asignación de Modalidad de Venta (1=Entregado, 4=Entrega directa, 2 o vacío sin flete=Recogido):
+            # Modalidad de Venta según VK13 (1=Entregado, 4=Entrega directa, 2=Recogido)
             cond_str = str(cond_exp).strip()
-            if cond_str in ('1', '01'):
+            if cond_str == '1':
                 modalidad_venta = 'Entregado'
-            elif cond_str in ('4', '04'):
+            elif cond_str == '4':
                 modalidad_venta = 'Entrega directa'
-            elif cond_str in ('2', '02'):
-                modalidad_venta = 'Recogido'
             else:
-                if imp_flete is not None and imp_flete > 0:
-                    modalidad_venta = 'Entregado'
-                else:
-                    modalidad_venta = 'Recogido'
+                modalidad_venta = 'Recogido'
             
             imp_costo_total = None
             imp_flete_compra = None
@@ -966,7 +1011,12 @@ def procesar_datos(data, cedis=None, modo_a=True, filtro_traope='2024'):
                 'Semaforo': '',
                 'No. Contrato Venta': co_row['Llave'] if co_row is not None and 'Llave' in co_row.index else '',
                 'UM Contrato': co_row['UM'] if co_row is not None and 'UM' in co_row.index else '',
-                'Precio Contrato': pd.to_numeric(co_row['Precio Neto'], errors='coerce') if co_row is not None and 'Precio Neto' in co_row.index else None
+                'Precio Contrato': pd.to_numeric(co_row['Precio Neto'], errors='coerce') if co_row is not None and 'Precio Neto' in co_row.index else None,
+
+                # Campos auxiliares (no se exportan a las hojas; sirven para el semáforo y auditoría)
+                'Cond Exp VK13': cond_vk13,
+                'Cond Exp Contrato': cond_cto,
+                'Disc Cond Exp': disc_cond_exp
             }
             
             # Evaluación del Semáforo
@@ -1248,7 +1298,7 @@ def construir_dashboard_ejecutivo(wb, df_matriz, cedis_str, fecha_str, filtro_tr
         c10.alignment = ALIGN_CENTER
         if c10.value == 'DIFERENCIA':
             c10.fill = FILL_WARN
-        elif c10.value in ('SIN_FLETE', 'SIN_COSTO', 'SIN_PV'):
+        elif c10.value in ('SIN_FLETE', 'SIN_COSTO', 'SIN_PV', 'DISC_COND_EXP'):
             c10.fill = FILL_ORANGE
         elif c10.value == 'OK':
             c10.fill = FILL_GREEN
@@ -1614,7 +1664,7 @@ def poblar_hoja_matriz(ws_matriz, df_matriz_sub, sheet_title="Matriz", es_client
                     
             # Semáforo (Col 33)
             if c_idx == 33 and isinstance(val, str):
-                if val in ('SIN_FLETE', 'SIN_PV', 'SIN_COSTO', 'SIN_MP'):
+                if val in ('SIN_FLETE', 'SIN_PV', 'SIN_COSTO', 'SIN_MP', 'DISC_COND_EXP'):
                     fill = FILL_ORANGE
                 elif val == 'DIFERENCIA':
                     fill = FILL_WARN

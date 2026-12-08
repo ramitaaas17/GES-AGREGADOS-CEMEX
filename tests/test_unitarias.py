@@ -94,3 +94,79 @@ def test_bloqueo_impide_doble_ejecucion(tmp_path):
                 pass
     with cli._bloqueo(tmp_path):  # se libera al terminar
         pass
+
+
+# --------------------------------------------------------------- reglas negocio nov-2026
+def _data_minima(mp_rows, fte_rows=None, traope_rows=None, pv_rows=None, cto_rows=None):
+    return {
+        "PVTA_MAT VK13": pd.DataFrame(mp_rows),
+        "PVTA_FTE VK13": pd.DataFrame(
+            fte_rows or [],
+            columns=["Clase Cond.", "Org. Ventas", "Shipfrom", "Centro", "Destinatario",
+                     "Cond. Exp.", "Material", "Inicio Validez", "Fin Validez", "Modif_Date", "Importe", "Unidad"],
+        ),
+        "CONT_COMPRA TRAOPE": pd.DataFrame(
+            traope_rows or [],
+            columns=["Doc. Compras", "Pos", "Ship From", "Nombre SF", "Centro", "Descripción Centro",
+                     "Destino", "Nombre Destino", "Material", "Descripción Material", "Peso Vol.",
+                     "Válido de", "Validez a", "Modif_Date", "Precio neto pedido", "UM Precio Pedido"],
+        ),
+        "PESO_VOL": pd.DataFrame(
+            pv_rows or [],
+            columns=["Material", "Texto de material", "Cant. UMB", "Cant. UMA"],
+        ),
+        "CONT_VTA ZSDD4501": pd.DataFrame(
+            cto_rows or [],
+            columns=["Org. Ventas", "UM", "Cond. Exp.", "Llave", "Precio Neto",
+                     "Fecha Fin validez", "Fecha Inicio validez", "Fecha Creación", "Ruta A",
+                     "Shipfrom", "Centro", "Destino", "Material"],
+        ),
+    }
+
+
+def test_cond_exp_solo_vk13_y_ruta_b_contratos():
+    data = _data_minima(
+        mp_rows=[{
+            "Clase Cond.": "ZMA6", "Org. Ventas": "7180", "Shipfrom": "900001", "Centro": "D830",
+            "Destinatario": "670001", "Material": "100001", "Inicio Validez": "20260101",
+            "Valido a": "99991231", "Modif_Date": "20261101", "Importe": "200", "Unidad": "M3",
+        }],
+        # Sin flete en VK13 -> debe derivar cond_exp='2' (Recogido) sin cascada al contrato '1'
+        fte_rows=[],
+        traope_rows=[{
+            "Doc. Compras": "460001", "Pos": "10", "Ship From": "900001", "Nombre SF": "SF TEST",
+            "Centro": "D830", "Descripción Centro": "CEDIS QRO", "Destino": "670001",
+            "Nombre Destino": "OBRA 1", "Material": "100001", "Descripción Material": "ARENA",
+            "Peso Vol.": "1.500", "Válido de": "20260101", "Validez a": "20291231",
+            "Modif_Date": "20261101", "Precio neto pedido": "150", "UM Precio Pedido": "M3",
+        }],
+        # Contrato en Ruta A tiene Cond. Exp. '1' (Entregado) -> debe marcar DISC_COND_EXP
+        cto_rows=[{
+            "Org. Ventas": "7180", "UM": "M3", "Cond. Exp.": "01", "Llave": "250001-10",
+            "Precio Neto": "200", "Fecha Fin validez": "20291231", "Fecha Inicio validez": "20260101",
+            "Fecha Creación": "20260101", "Ruta A": "D830-900001-670001-100001",
+            "Shipfrom": "900001", "Centro": "D830", "Destino": "670001", "Material": "100001",
+        }],
+    )
+    matriz, *_ = engine.procesar_datos(data, cedis=["D830"])
+    assert len(matriz) == 1
+    fila = matriz.iloc[0]
+    assert fila["Cond. Expedición"] == "2"
+    assert fila["Modalidad Venta"] == "Recogido"
+    assert fila["Semaforo"] == "DISC_COND_EXP"
+    assert pytest.approx(float(fila["PV"]), rel=1e-3) == 1.5
+
+
+def test_pv_respeta_cant_uma_y_vigencia_vk13_anio_curso():
+    data = _data_minima(
+        mp_rows=[{
+            "Clase Cond.": "ZMAH", "Org. Ventas": "7100", "Shipfrom": "900001", "Centro": "DW70",
+            "Destinatario": "D074", "Material": "100002", "Inicio Validez": "20260101",
+            "Valido a": "20291231", "Modif_Date": "20261110", "Importe": "150", "Unidad": "TN",
+        }],
+        pv_rows=[{"Material": "100002", "Texto de material": "GRAVA", "Cant. UMB": "145", "Cant. UMA": "100"}],
+    )
+    matriz, *_ = engine.procesar_datos(data, cedis=["DW70"], filtro_traope="2024")
+    assert len(matriz) == 1
+    assert pytest.approx(float(matriz.iloc[0]["PV"]), rel=1e-4) == 1.45
+
